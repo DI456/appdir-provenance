@@ -1,4 +1,4 @@
-///! Backup and removal with mandatory re-validation.
+//! 账本目录回收与明确授权的永久删除。
 ///!
 ///! Deleting is the only destructive part of this tool. Every candidate is re-checked
 ///! against the *current* monitor configuration and the *current* file system state right
@@ -33,7 +33,6 @@ pub enum BlockReason {
     ReparsePoint,
     WouldDeleteRoot,
     IdentityChanged,
-    BackupFailed,
     /// The directory could not even be renamed away, which means an application is still
     /// holding something inside it open.
     InUse,
@@ -53,7 +52,6 @@ impl BlockReason {
             BlockReason::ReparsePoint => "reparse-point",
             BlockReason::WouldDeleteRoot => "would-delete-root",
             BlockReason::IdentityChanged => "identity-changed",
-            BlockReason::BackupFailed => "backup-failed",
             BlockReason::InUse => "in-use",
             BlockReason::SelfOwned => "self-owned",
             BlockReason::IoError => "io-error",
@@ -71,7 +69,6 @@ impl BlockReason {
             BlockReason::ReparsePoint => "path is a reparse point (symlink or junction)",
             BlockReason::WouldDeleteRoot => "refusing to delete a monitor root or volume root",
             BlockReason::IdentityChanged => "directory identity differs from the ledger",
-            BlockReason::BackupFailed => "backup did not complete; deletion aborted",
             BlockReason::InUse => "an application is still using this directory",
             BlockReason::SelfOwned => "path belongs to this tool's own data directory",
             BlockReason::IoError => "file system error",
@@ -122,19 +119,16 @@ impl Candidate {
 }
 
 #[derive(Debug, Clone)]
-pub struct CleanOptions<'a> {
-    /// Where copies are written. `None` means "do not back up".
-    pub backup_dir: Option<&'a Path>,
+pub struct CleanOptions {
     /// Actual removal only when true; otherwise this is a plan/report run.
     pub commit: bool,
     /// Paths that must never be deleted, e.g. this tool's own data directory.
     pub protected_prefixes: Vec<DbPath>,
 }
 
-impl<'a> CleanOptions<'a> {
+impl CleanOptions {
     pub fn dry_run() -> Self {
         CleanOptions {
-            backup_dir: None,
             commit: false,
             protected_prefixes: Vec::new(),
         }
@@ -153,11 +147,8 @@ pub struct ActionItem {
     pub directory_path: DbPath,
     pub action: Action,
     pub detail: String,
-    pub backup_path: Option<PathBuf>,
     /// Set when the directory really was removed.
     pub deleted: bool,
-    /// Set when a backup copy was produced.
-    pub backed_up: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -166,7 +157,6 @@ pub struct CleanReport {
     pub actions: Vec<ActionItem>,
     pub committed: bool,
     pub deleted: usize,
-    pub backed_up: usize,
     pub skipped: usize,
     pub failed: usize,
 }
@@ -177,9 +167,6 @@ impl CleanReport {
     }
     pub fn blocked_count(&self) -> usize {
         self.candidates.iter().filter(|c| !c.deletable()).count()
-    }
-    pub fn has_backup_failure(&self) -> bool {
-        self.actions.iter().any(|a| a.detail.contains("backup"))
     }
 }
 
@@ -387,190 +374,91 @@ pub fn plan_for_exe(db: &Db, exe_path: &str, protected: &[DbPath]) -> Result<Vec
     Ok(out)
 }
 
-/// Recursively copy a directory tree; returns the number of copied files.
-pub fn backup_tree(src: &Path, dst: &Path) -> Result<usize> {
-    fs::create_dir_all(dst).map_err(|e| Error::Io {
-        path: dst.display().to_string(),
-        message: e.to_string(),
-    })?;
-    let mut copied = 0usize;
-    let mut stack = vec![src.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let rel = dir.strip_prefix(src).unwrap_or(Path::new("")).to_path_buf();
-        let out_dir = dst.join(rel);
-        fs::create_dir_all(&out_dir).map_err(|e| Error::Io {
-            path: out_dir.display().to_string(),
-            message: e.to_string(),
-        })?;
-        let rd = fs::read_dir(&dir).map_err(|e| Error::Io {
-            path: dir.display().to_string(),
-            message: e.to_string(),
-        })?;
-        for entry in rd {
-            let entry = entry.map_err(|e| Error::Io {
-                path: dir.display().to_string(),
-                message: e.to_string(),
-            })?;
-            let p = entry.path();
-            let ft = entry.file_type().map_err(|e| Error::Io {
-                path: p.display().to_string(),
-                message: e.to_string(),
-            })?;
-            if ft.is_dir() {
-                stack.push(p);
-            } else if ft.is_file() {
-                let to = out_dir.join(entry.file_name());
-                fs::copy(&p, &to).map_err(|e| Error::Io {
-                    path: p.display().to_string(),
-                    message: e.to_string(),
-                })?;
-                copied += 1;
-            } else {
-                return Err(Error::Blocked(format!(
-                    "backup aborted: {} is neither a plain file nor a directory",
-                    p.display()
-                )));
-            }
-        }
-    }
-    Ok(copied)
+/// 账本清理：默认只允许回收，交互入口可针对单项目明确授权永久删除。
+pub fn clean_one(db: &Db, cand: &Candidate, opts: &CleanOptions, now_ms: i64) -> Result<ActionItem> {
+    clean_one_interactive(db, cand, opts, &[], CleanRecord::Remove, now_ms, |_, _| Ok(CleanChoice::Skip), |_| {})
 }
 
-/// Report, and optionally perform, removal of one already-verified candidate.
-pub fn clean_one(db: &Db, cand: &Candidate, opts: &CleanOptions, now_ms: i64) -> Result<ActionItem> {
-    let fail = |action: Action, detail: String, backed_up: bool, backup_path: Option<PathBuf>| ActionItem {
-        directory_path: cand.directory_path.clone(),
-        action,
-        detail,
-        backup_path,
-        deleted: false,
-        backed_up,
-    };
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CleanChoice { Skip, RetryRecycle, PermanentlyDelete }
 
+#[derive(Clone, Copy)]
+pub enum CleanRecord { KeepMissing, Remove }
+
+pub fn clean_one_interactive(
+    db: &Db, cand: &Candidate, opts: &CleanOptions, protected: &[PathBuf], record: CleanRecord, now_ms: i64,
+    decide: impl FnOnce(&Path, &std::io::Error) -> std::io::Result<CleanChoice>,
+    progress: impl FnMut(String),
+) -> Result<ActionItem> {
+    let item = |action, detail: String, deleted| ActionItem {
+        directory_path: cand.directory_path.clone(), action, detail, deleted,
+    };
     if let Some((r, detail)) = &cand.blocked {
-        return Ok(fail(Action::Skipped, format!("{}: {detail}", r.code()), false, None));
+        return Ok(item(Action::Skipped, format!("{}: {detail}", r.code()), false));
     }
-    let target = PathBuf::from(&cand.directory_path);
     if !opts.commit {
-        return Ok(fail(
-            Action::Planned,
-            format!(
-                "would {}delete {}",
-                if opts.backup_dir.is_some() { "back up and " } else { "" },
-                cand.directory_path
-            ),
-            false,
-            None,
-        ));
+        return Ok(item(Action::Planned, "计划移到回收站".into(), false));
     }
-
-    // Re-verify immediately before any destructive action: the monitor configuration or
-    // the file system may have changed while the plan was shown to the user.
-    let fresh = verify(db, &cand.directory_path, Some(&cand.app_exe_path), &opts.protected_prefixes)?;
-    if let Some((r, detail)) = &fresh.blocked {
-        return Ok(fail(Action::Skipped, format!("re-check failed {r:?}: {detail}"), false, None));
-    }
-    if fresh.identity != cand.identity {
-        return Ok(fail(Action::Skipped, "re-check failed: identity-changed".to_string(), false, None));
-    }
-
-    let mut backup_path = None;
-    let mut backed_up = false;
-    if let Some(broot) = opts.backup_dir {
-        let name = path::file_name(&cand.directory_path).unwrap_or_else(|| "directory".to_string());
-        let stamp = crate::timefmt::stamp_ms(now_ms, crate::timefmt::local_offset_ms());
-        let dest = broot.join(format!("{name}-{stamp}"));
-        match backup_tree(&target, &dest) {
-            Ok(files) => {
-                backed_up = true;
-                backup_path = Some(dest);
-                let _ = files;
-            }
-            Err(e) => {
-                // A failed backup must never be followed by a deletion.
-                return Ok(fail(Action::Failed, format!("backup failed, deletion aborted: {e}"), false, None));
-            }
+    let validate = || -> Result<PathBuf> {
+        let fresh = verify(db, &cand.directory_path, Some(&cand.app_exe_path), &opts.protected_prefixes)?;
+        if fresh.blocked.is_some() || fresh.identity.is_none() || fresh.identity != cand.identity
+            || fresh.directory_id != cand.directory_id || fresh.created_at_ms != cand.created_at_ms {
+            return Err(Error::Blocked(format!("账本记录或目录身份已变化：{}", fresh.block_text())));
         }
-    }
-
-    // Two-step delete: rename first (detects "in use"), then remove the renamed tree.
-    let stamp_q = crate::timefmt::stamp_ms(now_ms, 0);
-    let quarantined = match quarantine(&target, &stamp_q) {
-        Ok(p) => p,
+        Ok(crate::force_delete::prepare(Path::new(&cand.directory_path), protected)?)
+    };
+    let target = match validate() {
+        Ok(path) => path,
+        Err(e) => return Ok(item(Action::Skipped, e.to_string(), false)),
+    };
+    let mut permanent = false;
+    let removal = match crate::recycle::send(&target) {
+        Ok(()) => Ok(()),
         Err(e) => {
-            return Ok(fail(
-                Action::Failed,
-                format!("in use, nothing deleted: could not rename {} ({e})", cand.directory_path),
-                backed_up,
-                backup_path,
-            ));
+            // 不确定是否已回收时，不再询问强删，更不能对同名替代对象动手。
+            if validate().is_err() {
+                return Ok(item(Action::Failed, format!("无法确认回收结果，账本未改动：{e}"), false));
+            }
+            let choice = match decide(&target, &e) {
+                Ok(choice) => choice,
+                Err(e) => return Ok(item(Action::Failed, format!("处理占用失败：{e}"), false)),
+            };
+            if choice == CleanChoice::Skip {
+                return Ok(item(Action::Failed, format!("未回收，保留账本记录：{e}"), false));
+            }
+            let target = match validate() {
+                Ok(path) => path,
+                Err(e) => return Ok(item(Action::Skipped, e.to_string(), false)),
+            };
+            permanent = choice == CleanChoice::PermanentlyDelete;
+            if permanent {
+                crate::force_delete::delete(&target, protected, progress).map(|_| ())
+            } else {
+                crate::recycle::send(&target)
+            }
         }
     };
-    // The renamed directory must still be the same object we verified.
-    match read_identity(&quarantined) {
-        Some(id) if cand.identity.map(|c| c == id).unwrap_or(true) => {}
-        other => {
-            return Ok(fail(
-                Action::Failed,
-                format!("identity-changed after rename, left in place: {} ({other:?})", quarantined.display()),
-                backed_up,
-                backup_path,
-            ));
+    if let Err(e) = removal {
+        return Ok(item(Action::Failed, format!("{}未完成，保留账本记录：{e}", if permanent { "永久删除" } else { "回收" }), false));
+    }
+    let mut detail = if permanent { "已永久删除".to_owned() } else { "已移到回收站".to_owned() };
+    if cand.directory_id >= 0 {
+        let update = match record {
+            CleanRecord::KeepMissing => db.mark_cleaned_record_missing(cand.directory_id, &cand.directory_path, cand.created_at_ms, now_ms),
+            CleanRecord::Remove => db.delete_cleaned_record(cand.directory_id, &cand.directory_path, cand.created_at_ms),
+        };
+        match update {
+            Ok(true) => {},
+            Ok(false) => detail.push_str("；账本记录已变更或不存在"),
+            Err(e) => detail.push_str(&format!("；更新账本记录失败：{e}")),
         }
     }
-
-    match remove_tree(&quarantined) {
-        Ok(()) => {
-            if cand.directory_id >= 0 {
-                let _ = db.set_status(cand.directory_id, RecordStatus::Missing, now_ms);
-            }
-            Ok(ActionItem {
-                directory_path: cand.directory_path.clone(),
-                action: Action::Planned,
-                detail: match &backup_path {
-                    Some(p) => format!("deleted, backup at {}", p.display()),
-                    None => "deleted without backup".to_string(),
-                },
-                backup_path,
-                deleted: true,
-                backed_up,
-            })
-        }
-        Err(e) => Ok(fail(
-            Action::Failed,
-            format!(
-                "delete failed after rename, the tree now sits at {}: {e}",
-                quarantined.display()
-            ),
-            backed_up,
-            backup_path,
-        )),
-    }
+    Ok(item(Action::Planned, detail, true))
 }
 
 /// Marker used by the two-step delete. Any path containing it is the tool's own transient
 /// quarantine directory and must never be registered in the ledger.
 pub const QUARANTINE_MARKER: &str = ".appdir-todelete-";
-
-/// Rename the directory out of the way, inside its own parent.
-///
-/// This is the point of the two-step delete: a recursive delete can appear to succeed even
-/// while an application holds a file inside open (Windows then leaves a dangling, already
-/// deleted object). Renaming, in contrast, fails hard when something is in use, so we learn
-/// about it *before* any data is destroyed.
-pub fn quarantine(target: &Path, stamp: &str) -> std::io::Result<PathBuf> {
-    let parent = target
-        .parent()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent directory"))?;
-    let name = target
-        .file_name()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no file name"))?
-        .to_string_lossy()
-        .to_string();
-    let q = parent.join(format!("{name}{QUARANTINE_MARKER}{stamp}"));
-    std::fs::rename(target, &q)?;
-    Ok(q)
-}
 
 /// Run a whole plan.
 pub fn execute(db: &Db, candidates: Vec<Candidate>, opts: &CleanOptions, now_ms: i64) -> Result<CleanReport> {
@@ -585,9 +473,6 @@ pub fn execute(db: &Db, candidates: Vec<Candidate>, opts: &CleanOptions, now_ms:
         if item.deleted {
             rep.deleted += 1;
         }
-        if item.backed_up {
-            rep.backed_up += 1;
-        }
         if item.action == Action::Skipped {
             rep.skipped += 1;
         }
@@ -598,34 +483,4 @@ pub fn execute(db: &Db, candidates: Vec<Candidate>, opts: &CleanOptions, now_ms:
     }
     rep.actions = actions;
     Ok(rep)
-}
-
-/// Removal with Windows error codes translated into readable causes.
-pub fn remove_tree(target: &Path) -> std::io::Result<()> {
-    match fs::remove_dir_all(target) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if let Some(code) = e.raw_os_error() {
-                if code == 32 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "the directory is held open by another process (sharing violation)",
-                    ));
-                }
-                if code == 5 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "access denied, or the directory is held open by another process",
-                    ));
-                }
-                if code == 145 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "directory became non-empty during removal",
-                    ));
-                }
-            }
-            Err(e)
-        }
-    }
 }

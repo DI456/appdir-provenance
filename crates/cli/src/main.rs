@@ -24,7 +24,7 @@ const USAGE: &str = r#"appdir - 应用数据目录溯源与清理 (v1, 用户态
 
   appdir clean --exe <EXE完整路径> [选项]      清理该程序创建的目录
   appdir clean --directory <目录路径> [选项]   清理单个目录
-      选项: --dry-run(默认) --backup --yes --max N
+      选项: --dry-run(默认) --yes --max N
 
   appdir daemon [--source watch|etw] [--root <目录>] [--seconds N]
                 [--seconds N]                   采集事件并写入账本
@@ -367,25 +367,10 @@ fn cmd_clean(args: &Args, dir: &Path) -> Result<i32, appdir_core::Error> {
 
     let commit = args.flag("yes") && !args.flag("dry-run");
     if !commit {
-        println!("\n这是预览, 未删除任何目录。要真正删除请加 --yes, 并建议同时加 --backup。");
+        println!("\n这是预览, 未删除任何目录。加 --yes 才会移到回收站。");
         return Ok(0);
     }
-    if args.flag("backup") && !args.flag("no-backup") {
-        // keep
-    }
-    let backup_root = if args.flag("no-backup") {
-        None
-    } else {
-        Some(dir.join("backups"))
-    };
-    if backup_root.is_none() {
-        println!("\n警告: 指定了 --no-backup, 将不产生备份。");
-    } else if let Some(b) = &backup_root {
-        println!("\n备份目录: {}", b.display());
-    }
-
     let opts = CleanOptions {
-        backup_dir: backup_root.as_deref(),
         commit: true,
         protected_prefixes: vec![dir.display().to_string()],
     };
@@ -393,7 +378,7 @@ fn cmd_clean(args: &Args, dir: &Path) -> Result<i32, appdir_core::Error> {
     println!();
     for item in &report.actions {
         let mark = if item.deleted {
-            "已删除"
+            "已回收"
         } else if item.action == clean::Action::Skipped {
             "已跳过"
         } else if item.action == clean::Action::Failed {
@@ -404,8 +389,8 @@ fn cmd_clean(args: &Args, dir: &Path) -> Result<i32, appdir_core::Error> {
         println!("  [{mark}] {}  {}", item.directory_path, item.detail);
     }
     println!(
-        "\n结果: 删除 {} 个, 备份 {} 个, 跳过 {} 个, 失败 {} 个",
-        report.deleted, report.backed_up, report.skipped, report.failed
+        "\n结果: 回收 {} 个, 跳过 {} 个, 失败 {} 个",
+        report.deleted, report.skipped, report.failed
     );
     if report.failed > 0 {
         return Ok(4);

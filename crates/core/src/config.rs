@@ -14,9 +14,6 @@ pub const CONFIG_VERSION: u32 = 1;
 pub struct AppConfig {
     pub version: u32,
     pub ledger_path: PathBuf,
-    /// 删除前是否备份到 backups\ 目录。旧配置文件缺少该字段时默认 true。
-    #[serde(default = "default_true")]
-    pub backup: bool,
     /// 注册表监视开关。只记录目录账本中已知 exe 的注册表写入。
     /// 修改后需重启 appdir-core.exe 生效。旧配置文件缺少该字段时默认 false。
     #[serde(default)]
@@ -51,10 +48,6 @@ impl AppConfig {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// exe 同目录下的配置文件路径。
 pub fn config_path_for_exe(exe_path: &Path) -> PathBuf {
     exe_path.parent().unwrap_or_else(|| Path::new(".")).join(CONFIG_FILE_NAME)
@@ -83,7 +76,6 @@ pub fn load_or_create(config_path: &Path) -> crate::Result<AppConfig> {
         let cfg = AppConfig {
             version: CONFIG_VERSION,
             ledger_path: default_ledger_path(config_path),
-            backup: true,
             registry_monitor: false,
             reg_mode: "off".into(),
             reg_prefixes: Vec::new(),
@@ -113,7 +105,6 @@ mod tests {
         AppConfig {
             version: CONFIG_VERSION,
             ledger_path: PathBuf::from("ledger.db"),
-            backup: true,
             registry_monitor,
             reg_mode: reg_mode.into(),
             reg_prefixes: Vec::new(),

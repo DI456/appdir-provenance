@@ -5,13 +5,15 @@
 //! - "移动并创建": 先把源移动到 B 的下一级, 再在原位置创建指向新位置的符号链接。
 //! - 相对目标: 同盘用相对路径, 跨盘自动回退绝对路径 (与原项目 SymlinkPlanner 一致)。
 //! - 所有文件操作在后台线程执行, UI 通过 channel 轮询进度, 窗口不卡死; 支持取消 (按条粒度)。
-//! - 占用解锁 (unlocker.rs, 移植自 UnlockDelete): "移动并创建"遇文件被占用时, 可用
-//!   Restart Manager 找到占用进程并结束后重试; 仍失败则中止并把已移动的条目全部回滚到原位,
-//!   同时弹出错误窗口。
+//! - 移动先整批复制；遇占用可选择解除占用后重试，或回退。
+//! - 所有链接建好后，才清理暂存的源文件。
 //! - 创建成功的链接写入账本 symlink_records 表, 历史记录子页可勾选删除 (只删链接不碰本体)。
 
+mod move_item;
+use crate::lock_prompt::{self, Choice, Prompt};
+
 use appdir_core::timefmt;
-use crate::unlocker;
+
 use eframe::egui;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -23,7 +25,6 @@ pub struct SymlinkState {
     view: View,
     items: Vec<PathBuf>,
     dest: String,
-    unlock: bool, // 遇占用自动结束进程并重试 (仅移动并创建)
     results: Vec<(bool, String)>, // (是否错误, 文本)
     busy: bool,
     done: usize,
@@ -31,7 +32,8 @@ pub struct SymlinkState {
     current: String,
     cancel: Arc<AtomicBool>,
     rx: Option<mpsc::Receiver<Msg>>,
-    popup: Option<Vec<String>>, // 回滚报错弹窗
+    lock_prompt: Option<Prompt>,
+    popup: Option<Vec<String>>, // 失败说明弹窗
     // 历史记录子页
     records: Vec<RecRow>,
     history_stale: bool,
@@ -55,10 +57,10 @@ enum Mode {
 }
 
 enum Msg {
+    Locked(Prompt),
     Progress(String),   // 当前正在处理的条目
-    Info(String),       // 过程信息 (不占进度)
     Item(bool, String), // 单条结果
-    Aborted(Vec<String>), // 移动失败已回滚, 弹窗内容
+    Aborted(Vec<String>), // 移动已停止, 弹窗内容
     Done,               // 全部结束
 }
 
@@ -76,7 +78,6 @@ impl SymlinkState {
             view: View::Operate,
             items: Vec::new(),
             dest: String::new(),
-            unlock: true,
             results: Vec::new(),
             busy: false,
             done: 0,
@@ -84,6 +85,7 @@ impl SymlinkState {
             current: String::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             rx: None,
+            lock_prompt: None,
             popup: None,
             records: Vec::new(),
             history_stale: true,
@@ -95,7 +97,7 @@ impl SymlinkState {
         self.history_stale = true;
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, _config: &Path, _ledger: &Path) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.view, View::Operate, "操作");
             ui.selectable_value(&mut self.view, View::History, "历史记录");
@@ -110,6 +112,12 @@ impl SymlinkState {
         self.ui_popup(ui.ctx());
     }
 
+
+    pub fn show_lock_prompt(&mut self, ctx: &egui::Context) {
+        if self.cancel.load(Ordering::Relaxed) { self.lock_prompt = None; }
+        lock_prompt::show(ctx, "symlink-lock", &mut self.lock_prompt);
+    }
+
     fn ui_popup(&mut self, ctx: &egui::Context) {
         let Some(msgs) = self.popup.clone() else { return };
         let mut open = true;
@@ -119,7 +127,7 @@ impl SymlinkState {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label("移动过程中出现无法恢复的错误, 已完成的条目已移回原位:");
+                ui.label("移动结果：");
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     for m in &msgs {
@@ -219,10 +227,7 @@ impl SymlinkState {
                 }
                 ui.label("先把源移动到 B 的下一级, 再在原位置创建指向新位置的符号链接");
             });
-            ui.checkbox(
-                &mut self.unlock,
-                "遇到占用自动解锁: 结束占用进程后重试; 仍失败则中止移动并回滚已移动的文件 (仅\"移动并创建\")",
-            );
+            ui.weak("全部复制成功后才移动源；遇到占用可解锁重试或回退。");
         });
         ui.add_space(8.0);
 
@@ -360,8 +365,8 @@ impl SymlinkState {
         let mut finished = false;
         while let Ok(m) = rx.try_recv() {
             match m {
+                Msg::Locked(prompt) => self.lock_prompt = Some(prompt),
                 Msg::Progress(current) => self.current = current,
-                Msg::Info(msg) => self.results.push((false, msg)),
                 Msg::Item(ok, msg) => {
                     self.results.push((!ok, msg));
                     self.done += 1;
@@ -437,7 +442,7 @@ impl SymlinkState {
             plan.push(Entry { src: it, is_dir, name });
         }
         self.items = plan.iter().map(|e| e.src.clone()).collect(); // 保留通过校验的项在列表里
-        if plan.is_empty() {
+        if plan.is_empty() || (mode == Mode::MoveAndCreate && !errs.is_empty()) {
             self.results = errs.into_iter().map(|m| (true, m)).collect();
             return;
         }
@@ -467,11 +472,33 @@ impl SymlinkState {
         self.rx = Some(rx);
         let cancel = self.cancel.clone();
         let db = self.db.clone();
-        let unlock = self.unlock;
         std::thread::spawn(move || {
-            // 已成功完成的移动条目 (用于失败回滚): (原位置, 新位置)
-            let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-            let mut abort_err: Option<String> = None;
+            if mode == Mode::MoveAndCreate {
+                match move_item::run_batch(&plan, &dest, &cancel,
+                    |text| { let _ = tx.send(Msg::Progress(text)); },
+                    |src, stage| lock_prompt::resolve(src, &[], stage, false,
+                        |text| { let _ = tx.send(Msg::Progress(text)); },
+                        |prompt| { let _ = tx.send(Msg::Locked(prompt)); },
+                    ).map(|choice| choice == Choice::Retry),
+                ) {
+                    Ok(warnings) => {
+                        for entry in &plan {
+                            let target = dest.join(&entry.name);
+                            let mut text = format!("已移动 {} → {}，并在原位创建链接", entry.src.display(), target.display());
+                            if let Some(db) = &db {
+                                if let Err(e) = db.add_symlink_record(&entry.src.to_string_lossy(), &target.to_string_lossy()) {
+                                    text.push_str(&format!("；账本写入失败：{e}"));
+                                }
+                            }
+                            let _ = tx.send(Msg::Item(true, text));
+                        }
+                        if !warnings.is_empty() { let _ = tx.send(Msg::Aborted(warnings)); }
+                    }
+                    Err(messages) => { let _ = tx.send(Msg::Aborted(messages)); }
+                }
+                let _ = tx.send(Msg::Done);
+                return;
+            }
             for e in &plan {
                 if cancel.load(Ordering::Relaxed) {
                     let _ = tx.send(Msg::Item(false, format!("已取消: {} (未处理)", e.src.display())));
@@ -502,160 +529,16 @@ impl SymlinkState {
                             }
                         }
                     }
-                    Mode::MoveAndCreate => {
-                        let new_loc = dest.join(&e.name);
-                        let mut mv = move_path(&e.src, &new_loc);
-                        if mv.is_err() && unlock {
-                            // 占用解锁: Restart Manager 找占用者 → 结束 → 重试
-                            let paths = collect_rm_paths(&e.src);
-                            let lockers = unlocker::find_locking_processes(&paths);
-                            if !lockers.is_empty() {
-                                let names: Vec<String> = lockers
-                                    .iter()
-                                    .map(|l| format!("{}(pid {})", l.name, l.pid))
-                                    .collect();
-                                let _ = tx.send(Msg::Info(format!(
-                                    "{} 被占用: {}; 尝试结束后重试",
-                                    e.src.display(),
-                                    names.join(", ")
-                                )));
-                                let mut killed = 0usize;
-                                let me = std::process::id();
-                                for l in &lockers {
-                                    if l.pid != me && unlocker::kill_process(l.pid) {
-                                        killed += 1;
-                                    }
-                                }
-                                let _ = tx.send(Msg::Info(format!(
-                                    "已结束 {}/{} 个占用进程, 等待后重试",
-                                    killed,
-                                    lockers.len()
-                                )));
-                                std::thread::sleep(std::time::Duration::from_millis(500));
-                                mv = move_path(&e.src, &new_loc);
-                            }
-                        }
-                        match mv {
-                            Err(err) => {
-                                let suffix = if unlock { " (尝试解锁后仍失败)" } else { "" };
-                                err_msg = Some(format!(
-                                    "失败 [{}]: {}{}",
-                                    e.name,
-                                    io_hint(err),
-                                    suffix
-                                ));
-                            }
-                            Ok(()) => {
-                                let parent = e.src.parent().unwrap_or(Path::new("."));
-                                let target =
-                                    relative_target(parent, &new_loc).unwrap_or_else(|| new_loc.clone());
-                                match create_symlink(&e.src, &target, e.is_dir) {
-                                    Ok(()) => {
-                                        moved.push((e.src.clone(), new_loc.clone()));
-                                        ok_msg = Some(format!(
-                                            "已移动 {} -> {} 并在原位置创建链接",
-                                            e.src.display(),
-                                            new_loc.display()
-                                        ));
-                                        if let Some(d) = &db {
-                                            if let Err(err) = d.add_symlink_record(
-                                                &e.src.display().to_string(),
-                                                &new_loc.display().to_string(),
-                                            ) {
-                                                ok_msg = Some(format!(
-                                                    "{} (账本记录写入失败: {err})",
-                                                    ok_msg.unwrap()
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        // 链接建不上: 把本条文件搬回去
-                                        match move_path(&new_loc, &e.src) {
-                                            Ok(()) => {
-                                                err_msg = Some(format!(
-                                                    "失败 [{}]: 链接创建失败 ({}), 文件已移回原位",
-                                                    e.name,
-                                                    io_hint(err)
-                                                ));
-                                            }
-                                            Err(e2) => {
-                                                err_msg = Some(format!(
-                                                    "失败 [{}]: 链接创建失败 ({}) 且移回失败 ({}), 文件留在 {}",
-                                                    e.name,
-                                                    io_hint(err),
-                                                    io_hint(e2),
-                                                    new_loc.display()
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    Mode::MoveAndCreate => unreachable!(),
                 }
                 if let Some(m) = ok_msg {
                     let _ = tx.send(Msg::Item(true, m));
                 }
-                if let Some(m) = err_msg {
-                    let _ = tx.send(Msg::Item(false, m.clone()));
-                    if mode == Mode::MoveAndCreate {
-                        abort_err = Some(m);
-                        break; // 中止后续条目
-                    }
-                }
-            }
-            // 移动模式失败 → 把已完成的条目全部回滚到原位
-            if let Some(err) = abort_err {
-                let mut msgs = vec![err, "已完成的条目正在回滚到原位:".into()];
-                for (src, new_loc) in moved.iter().rev() {
-                    let _ = remove_symlink(src); // 删掉原位置的链接 (如果有)
-                    match move_path(new_loc, src) {
-                        Ok(()) => msgs.push(format!("已移回: {}", src.display())),
-                        Err(e) => msgs.push(format!(
-                            "移回失败: {} 原因: {} (文件仍留在 {})",
-                            src.display(),
-                            io_hint(e),
-                            new_loc.display()
-                        )),
-                    }
-                    if let Some(d) = &db {
-                        let _ = d.delete_symlink_records(&[src.display().to_string()]);
-                    }
-                }
-                msgs.push("整个移动操作已中止, 回滚执行完毕。".into());
-                let _ = tx.send(Msg::Aborted(msgs));
+                if let Some(m) = err_msg { let _ = tx.send(Msg::Item(false, m)); }
             }
             let _ = tx.send(Msg::Done);
         });
     }
-}
-
-/// Restart Manager 注册用的路径列表: 目录展开为自身 + 内部文件 (上限 400)。
-fn collect_rm_paths(src: &Path) -> Vec<String> {
-    let mut out = vec![src.display().to_string()];
-    if src.is_dir() {
-        let mut stack = vec![src.to_path_buf()];
-        let mut n = 0usize;
-        while let Some(d) = stack.pop() {
-            if let Ok(rd) = std::fs::read_dir(&d) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else {
-                        out.push(p.display().to_string());
-                        n += 1;
-                    }
-                    if n >= 400 {
-                        return out;
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 /// 链接当前状态备注 (历史记录展示用)。
@@ -723,35 +606,6 @@ fn relative_target(from_dir: &Path, target: &Path) -> Option<PathBuf> {
         out.push(".");
     }
     Some(out)
-}
-
-fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if std::fs::rename(src, dst).is_ok() {
-        return Ok(());
-    }
-    // 跨盘: 复制后删除源
-    if src.is_dir() {
-        copy_dir(src, dst)?;
-        std::fs::remove_dir_all(src)
-    } else {
-        std::fs::copy(src, dst)?;
-        std::fs::remove_file(src)
-    }
-}
-
-fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let sp = entry.path();
-        let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
-            copy_dir(&sp, &dp)?;
-        } else {
-            std::fs::copy(&sp, &dp)?;
-        }
-    }
-    Ok(())
 }
 
 /// 在 dest 里建一个指向自身的临时符号链接再删除, 验证当前进程有权限。

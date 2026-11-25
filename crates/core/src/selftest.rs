@@ -285,41 +285,12 @@ pub fn run(db_path: &Path, sandbox: &Path) -> Result<Vec<Step>> {
         wrong.block_text(),
     ));
 
-    // --- case 13: backup failure aborts deletion -------------------------
-    let blocked_backup_root = sandbox.join("i-am-a-file");
-    std::fs::write(&blocked_backup_root, b"not a directory").unwrap();
-    let opts = CleanOptions {
-        backup_dir: Some(&blocked_backup_root),
-        commit: true,
-        protected_prefixes: Vec::new(),
-    };
-    let rep = clean::execute(&db, vec![plan], &opts, now)?;
+    // 自检默认不往当前用户的回收站留下测试文件；实机回收由单独测试覆盖。
+    let report = clean::execute(&db, vec![plan], &CleanOptions::dry_run(), now)?;
     steps.push(check(
-        "a failed backup stops the deletion",
-        rep.failed == 1 && target.exists(),
-        format!("{:?}", rep.actions.iter().map(|a| &a.detail).collect::<Vec<_>>()),
-    ));
-
-    // --- case 14: successful backup + delete ----------------------------
-    let backup_root = sandbox.join("backups");
-    let cand = clean::verify(&db, &target.to_string_lossy(), Some(&exe_b), &[])?;
-    let opts2 = CleanOptions {
-        backup_dir: Some(&backup_root),
-        commit: true,
-        protected_prefixes: Vec::new(),
-    };
-    let rep2 = clean::execute(&db, vec![cand], &opts2, now)?;
-    let backed = std::fs::read_dir(&backup_root).map(|rd| rd.count()).unwrap_or(0);
-    steps.push(check(
-        "backup then delete succeeds and the ledger row becomes missing",
-        rep2.deleted == 1 && !target.exists() && backed == 1,
-        format!("deleted={} backups={backed} {:?}", rep2.deleted, rep2.actions.first().map(|a| &a.detail)),
-    ));
-    let after = db.dir_by_path(&target.to_string_lossy())?;
-    steps.push(check(
-        "the removed directory is recorded as missing, not erased from history",
-        after.as_ref().map(|r| r.record_status == RecordStatus::Missing).unwrap_or(false),
-        format!("{:?}", after.map(|r| r.record_status)),
+        "dry-run leaves both the directory and the ledger record unchanged",
+        report.deleted == 0 && target.exists() && db.dir_by_path(&target.to_string_lossy())?.is_some(),
+        format!("{:?}", report.actions),
     ));
 
     // --- case 15: a link or junction target is refused ------------------

@@ -2,9 +2,11 @@ pub mod clean;
 pub mod config;
 pub mod db;
 pub mod filter;
+pub mod force_delete;
 pub mod ledger;
 pub mod path;
 pub mod query;
+mod recycle;
 pub mod regcheck;
 pub mod selftest;
 pub mod source;
@@ -16,7 +18,7 @@ pub mod error;
 
 pub use crate::error::{Error, Result};
 pub use clean::{
-    backup_tree, clean_one, execute, plan_for_exe, read_identity, remove_tree, verify, Action, ActionItem,
+    clean_one, execute, plan_for_exe, read_identity, verify, Action, ActionItem,
     BlockReason, Candidate, CleanOptions, CleanReport, DirIdentity,
 };
 pub use db::{AppRow, Db, DirRow, IgnoredRow, InsertOutcome, RegAppSummary, RegRow, SymlinkRecord};
